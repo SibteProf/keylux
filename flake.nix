@@ -87,7 +87,7 @@
               mkdir -p "$out/share/keylux" "$out/lib/udev/rules.d" "$out/share/applications"
               cp -r effects "$out/share/keylux/effects"
               # uaccess must be set before systemd's 73-seat-late.rules applies ACLs.
-              cp packaging/99-aula.rules "$out/lib/udev/rules.d/70-keylux.rules"
+              cp packaging/70-aula.rules "$out/lib/udev/rules.d/70-keylux.rules"
               cp ${lib.head desktopItems}/share/applications/* "$out/share/applications/"
             '';
 

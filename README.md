@@ -239,12 +239,16 @@ sudo pacman -S gtk3 xdotool libusb pkgconf
 Opening the vendor HID interface needs a udev rule:
 
 ```bash
-sudo cp packaging/99-aula.rules /etc/udev/rules.d/
+sudo cp packaging/70-aula.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
+The rule must sort before systemd's `73-seat-late.rules`, which applies the
+`uaccess` tag. If you installed an older `99-aula.rules`, remove it from
+`/etc/udev/rules.d/`.
+
 The rule covers the wired board. A 2.4 GHz receiver has its own id, so
-`packaging/99-aula.rules` carries a commented template to fill in with whatever
+`packaging/70-aula.rules` carries a commented template to fill in with whatever
 `scan --deep` reports.
 
 ## Cross-brand quick start
