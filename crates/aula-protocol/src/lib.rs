@@ -90,7 +90,7 @@ pub enum Error {
         // udev rule, and the bare message gives a Linux user nothing to act on.
         if cfg!(target_os = "linux") {
             " — on Linux, a collection that will not open usually means the udev \
-             rule is missing; see packaging/99-aula.rules"
+             rule is missing; see packaging/70-aula.rules"
         } else {
             ""
         }
