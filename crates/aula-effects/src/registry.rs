@@ -1,6 +1,7 @@
 //! Effect registry: built-ins plus user scripts, with hot reload.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::animation::AnimationEffect;
 use crate::composition::CompositeEffect;
@@ -20,6 +21,7 @@ pub enum Source {
 pub struct Entry {
     pub meta: EffectMeta,
     pub source: Source,
+    pub is_static: bool,
     effect: Box<dyn Effect>,
 }
 
@@ -33,6 +35,13 @@ impl Entry {
     pub fn runtime_error(&self) -> Option<&str> {
         self.effect.runtime_error()
     }
+
+    /// True when this effect streams full-board motion that the 2.4 GHz
+    /// wireless receiver cannot keep up with. Static per-key compositions and
+    /// animations send one unchanged frame and work wirelessly.
+    pub fn blocks_wireless(&self) -> bool {
+        matches!(self.source, Source::Animation(_) | Source::Composition(_)) && !self.is_static
+    }
 }
 
 /// Everything the user can pick from.
@@ -44,6 +53,8 @@ pub struct Registry {
     pub errors: Vec<String>,
     dir: Option<PathBuf>,
     anim_dir: Option<PathBuf>,
+    anim_stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    comp_stamps: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 impl Registry {
@@ -74,6 +85,7 @@ impl Registry {
     }
 
     fn load_compositions(&mut self) {
+        self.comp_stamps = file_stamps(self.anim_dir.as_deref(), "klx");
         let Some(dir) = self.anim_dir.clone() else {
             return;
         };
@@ -82,6 +94,7 @@ impl Registry {
                 Ok(fx) => self.entries.push(Entry {
                     meta: fx.meta(),
                     source: Source::Composition(path),
+                    is_static: fx.composition().is_static(),
                     effect: Box::new(fx),
                 }),
                 Err(e) => self.errors.push(format!("{}: {e}", name_of(&path))),
@@ -90,6 +103,7 @@ impl Registry {
     }
 
     fn load_animations(&mut self) {
+        self.anim_stamps = file_stamps(self.anim_dir.as_deref(), "json");
         let Some(dir) = self.anim_dir.clone() else {
             return;
         };
@@ -108,6 +122,7 @@ impl Registry {
                 Ok(fx) => self.entries.push(Entry {
                     meta: fx.meta(),
                     source: Source::Animation(path),
+                    is_static: fx.animation().is_static(),
                     effect: Box::new(fx),
                 }),
                 Err(e) => self.errors.push(format!("{}: {e}", name_of(&path))),
@@ -129,6 +144,7 @@ impl Registry {
             self.entries.push(Entry {
                 meta: e.meta(),
                 source: Source::Builtin,
+                is_static: false,
                 effect: e,
             });
         }
@@ -154,6 +170,7 @@ impl Registry {
                 Ok(fx) => self.entries.push(Entry {
                     meta: fx.meta(),
                     source: Source::Script(path),
+                    is_static: false,
                     effect: Box::new(fx),
                 }),
                 Err(e) => self.errors.push(e.to_string()),
@@ -182,8 +199,8 @@ impl Registry {
                 .iter()
                 .any(|e| matches!(&e.source, Source::Script(_)) && self.is_stale(e));
 
-        let anims_changed = self.anim_paths() != self.loaded_anim_paths();
-        let comps_changed = self.comp_paths() != self.loaded_comp_paths();
+        let anims_changed = file_stamps(self.anim_dir.as_deref(), "json") != self.anim_stamps;
+        let comps_changed = file_stamps(self.anim_dir.as_deref(), "klx") != self.comp_stamps;
 
         if changed || anims_changed || comps_changed {
             self.entries.retain(|e| e.source == Source::Builtin);
@@ -199,40 +216,6 @@ impl Registry {
         // ScriptEffect tracks its own mtime; a full reload is simpler and only
         // happens when something actually changed on disk.
         false
-    }
-
-    fn anim_paths(&self) -> Vec<PathBuf> {
-        list_ext(self.anim_dir.as_deref(), "json")
-    }
-
-    fn comp_paths(&self) -> Vec<PathBuf> {
-        list_ext(self.anim_dir.as_deref(), "klx")
-    }
-
-    fn loaded_comp_paths(&self) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = self
-            .entries
-            .iter()
-            .filter_map(|e| match &e.source {
-                Source::Composition(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
-        v.sort();
-        v
-    }
-
-    fn loaded_anim_paths(&self) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = self
-            .entries
-            .iter()
-            .filter_map(|e| match &e.source {
-                Source::Animation(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
-        v.sort();
-        v
     }
 
     fn script_paths(&self) -> Vec<PathBuf> {
@@ -262,6 +245,16 @@ impl Registry {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn file_stamps(dir: Option<&Path>, ext: &str) -> Vec<(PathBuf, Option<SystemTime>)> {
+    list_ext(dir, ext)
+        .into_iter()
+        .map(|p| {
+            let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+            (p, mtime)
+        })
+        .collect()
 }
 
 fn list_ext(dir: Option<&Path>, ext: &str) -> Vec<PathBuf> {
@@ -349,5 +342,27 @@ mod tests {
         assert!(r.find("ok").is_some(), "good script still loads");
         assert_eq!(r.errors.len(), 1, "bad script reported once");
         assert!(r.errors[0].contains("bad.rhai"));
+    }
+
+    #[test]
+    fn static_compositions_are_wireless_safe_while_animated_ones_are_blocked() {
+        let anim = std::env::temp_dir().join("aula-registry-wireless-static");
+        let _ = std::fs::remove_dir_all(&anim);
+        std::fs::create_dir_all(&anim).unwrap();
+        crate::composition::Composition::new("Static Game", 4)
+            .save(anim.join("static-game.klx"))
+            .unwrap();
+        let mut animated = crate::composition::Composition::new("Moving Game", 4);
+        animated.layers.push(crate::composition::Layer::generator(
+            "gen",
+            crate::generators::GenParams::default(),
+        ));
+        animated.save(anim.join("moving-game.klx")).unwrap();
+
+        let r = Registry::with_all("../../effects", &anim);
+        let s = r.find("static-game").unwrap();
+        let m = r.find("moving-game").unwrap();
+        assert!(!r.entries[s].blocks_wireless());
+        assert!(r.entries[m].blocks_wireless());
     }
 }

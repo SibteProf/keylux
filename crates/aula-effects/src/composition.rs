@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use aula_protocol::{Frame, KeyPos, Rgb};
 
-use crate::animation::{Animation, AnimationError};
+use crate::animation::{Animation, AnimationError, Keyframe};
 use crate::generators::{self, GenParams};
 use crate::{Effect, EffectMeta, ParamSpec, RenderCtx};
 
@@ -149,9 +149,10 @@ pub struct Composition {
 }
 
 impl Composition {
-    /// A new composition with a single black keyframe layer to paint on.
+    /// A new composition with a single static keyframe layer to paint on.
     pub fn new(name: &str, leds: usize) -> Self {
         let mut base = Animation::new("Base", leds);
+        base.keyframes = vec![Keyframe::black(0.0, leds)];
         base.interpolate = true;
         Self {
             name: name.to_string(),
@@ -161,6 +162,19 @@ impl Composition {
             loops: true,
             layers: vec![Layer::keyframes("Base", base)],
         }
+    }
+
+    /// True when no enabled layer produces motion (every enabled layer is
+    /// static keyframes). Static compositions only need a single frame write
+    /// and work over the 2.4 GHz wireless receiver.
+    pub fn is_static(&self) -> bool {
+        self.layers
+            .iter()
+            .filter(|l| l.enabled)
+            .all(|l| match &l.content {
+                LayerContent::Keyframes(a) => a.is_static(),
+                LayerContent::Generator(_) => false,
+            })
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, AnimationError> {
@@ -298,18 +312,32 @@ impl CompositeEffect {
 
 impl Effect for CompositeEffect {
     fn meta(&self) -> EffectMeta {
+        let is_static = self.comp.is_static();
+        let params = if is_static {
+            vec![ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0)]
+        } else {
+            vec![
+                ParamSpec::float("speed", "Speed", 0.1, 4.0, 1.0),
+                ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0),
+            ]
+        };
         EffectMeta {
             id: self.id.clone(),
             name: self.comp.name.clone(),
             description: if self.comp.description.is_empty() {
-                format!("{} layers", self.comp.layers.len())
+                if is_static {
+                    if self.comp.layers.len() <= 1 {
+                        "Static per-key lighting".into()
+                    } else {
+                        format!("Static · {} layers", self.comp.layers.len())
+                    }
+                } else {
+                    format!("{} layers", self.comp.layers.len())
+                }
             } else {
                 self.comp.description.clone()
             },
-            params: vec![
-                ParamSpec::float("speed", "Speed", 0.1, 4.0, 1.0),
-                ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0),
-            ],
+            params,
         }
     }
 
@@ -608,5 +636,32 @@ mod tests {
         let expanded = render(&mut fx, &b, 6);
         assert_eq!(expanded.get(5), first.get(1));
         assert!(!expanded.get(5).is_black());
+    }
+
+    #[test]
+    fn new_composition_is_static_per_key_lighting() {
+        let mut comp = Composition::new("CS2", 126);
+        assert!(comp.is_static());
+        if let LayerContent::Keyframes(a) = &mut comp.layers[0].content {
+            a.keyframes[0].colors[0] = HexColor::from(Rgb::new(255, 0, 0));
+        }
+        let mut fx = CompositeEffect::new(comp, "cs2");
+        assert_eq!(fx.meta().params.len(), 1);
+        assert_eq!(fx.meta().params[0].id, "brightness");
+        let a = render_at(&mut fx, 0.0);
+        let b = render_at(&mut fx, 1.5);
+        assert_eq!(a, b);
+        assert_eq!(a.get(0), Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn animated_composition_is_not_static() {
+        let mut comp = Composition::new("Animated", 4);
+        assert!(comp.is_static());
+        comp.layers
+            .push(Layer::generator("gen", GenParams::default()));
+        assert!(!comp.is_static());
+        comp.layers[1].enabled = false;
+        assert!(comp.is_static());
     }
 }

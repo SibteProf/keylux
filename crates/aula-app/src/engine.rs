@@ -96,6 +96,7 @@ pub struct EffectInfo {
     pub is_script: bool,
     pub is_animation: bool,
     pub is_composition: bool,
+    pub blocks_wireless: bool,
     pub file: Option<String>,
 }
 
@@ -839,6 +840,7 @@ fn publish_effects(shared: &Arc<Mutex<Shared>>, reg: &Registry) {
             is_script: matches!(e.source, Source::Script(_)),
             is_animation: matches!(e.source, Source::Animation(_)),
             is_composition: matches!(e.source, Source::Composition(_)),
+            blocks_wireless: e.blocks_wireless(),
             file: match &e.source {
                 Source::Script(p) | Source::Animation(p) | Source::Composition(p) => Some(
                     p.file_name()
@@ -857,20 +859,19 @@ fn publish_effects(shared: &Arc<Mutex<Shared>>, reg: &Registry) {
 }
 
 /// Does the effect at `idx` stream full-board motion the radio can't keep up
-/// with? Keyframe animations and layered compositions both do, so both are
-/// blocked over the wireless link; built-ins and scripts are not.
+/// with? Animated keyframes and layered compositions do, so they are blocked
+/// over the wireless link; static per-key lighting, built-ins and scripts are
+/// not.
 fn blocks_wireless(reg: &Registry, idx: usize) -> bool {
     reg.entries
         .get(idx)
-        .map(|e| matches!(e.source, Source::Animation(_) | Source::Composition(_)))
+        .map(|e| e.blocks_wireless())
         .unwrap_or(false)
 }
 
 /// The first effect safe to drive over the wireless link, for the fallback.
 fn first_wireless_safe(reg: &Registry) -> Option<usize> {
-    reg.entries
-        .iter()
-        .position(|e| !matches!(e.source, Source::Animation(_) | Source::Composition(_)))
+    reg.entries.iter().position(|e| !e.blocks_wireless())
 }
 
 fn current_params(reg: &Registry, idx: usize) -> Params {
