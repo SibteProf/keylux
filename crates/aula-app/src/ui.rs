@@ -35,6 +35,9 @@ pub struct App {
     anim_dir: std::path::PathBuf,
     tab: Tab,
     editor: Option<Editor>,
+    /// When set, saving in Create automatically assigns the saved lighting to
+    /// this app profile index.
+    assign_to_profile: Option<usize>,
     notice: Option<String>,
     effect_query: String,
     sidebar_visible: bool,
@@ -143,6 +146,7 @@ impl App {
             anim_dir,
             tab: Tab::Play,
             editor: None,
+            assign_to_profile: None,
             notice: None,
             effect_query: String::new(),
             sidebar_visible: true,
@@ -681,7 +685,35 @@ impl App {
         });
     }
 
-    fn app_profiles_ui(&mut self, ui: &mut egui::Ui) {
+    fn open_effect_in_editor(&mut self, effect: &crate::engine::EffectInfo) {
+        let Some(file) = effect.file.as_ref() else {
+            return;
+        };
+        let path = self.anim_dir.join(file);
+        let stem = std::path::Path::new(file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.clone());
+        let opened = if effect.is_composition {
+            aula_effects::Composition::load(&path).map(|c| Editor::from_composition(c, stem))
+        } else {
+            aula_effects::Animation::load(&path).map(|a| Editor::from_animation(a, stem))
+        };
+        match opened {
+            Ok(ed) => {
+                if self.live_active {
+                    self.engine.send(Cmd::LivePreview(None));
+                    self.live_active = false;
+                }
+                self.editor = Some(ed);
+                self.assign_to_profile = None;
+                self.tab = Tab::Create;
+            }
+            Err(e) => self.notice = Some(format!("Could not open: {e}")),
+        }
+    }
+
+    fn app_profiles_ui(&mut self, ui: &mut egui::Ui, leds: usize) {
         theme::page_heading(
             ui,
             "Apps",
@@ -764,6 +796,9 @@ impl App {
         }
         let mut remove = None;
         let mut move_profile = None;
+        let mut edit_effect: Option<crate::engine::EffectInfo> = None;
+        let mut create_for_profile: Option<(usize, String)> = None;
+        let editor_clean = self.editor.as_ref().map_or(true, |ed| !ed.dirty);
         let count = self.settings.app_lighting.profiles.len();
         for (index, profile) in self.settings.app_lighting.profiles.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
@@ -848,16 +883,56 @@ impl App {
                                 }
                             }
                             dirty |= preset_ui(ui, &mut profile.lighting, &effects);
-                            if ui
-                                .add_enabled(
-                                    current.is_some(),
-                                    egui::Button::new("Use current lighting for this profile"),
-                                )
-                                .clicked()
-                            {
-                                profile.lighting = current.clone().unwrap();
-                                dirty = true;
-                            }
+                            let assigned_editable = effects.iter().find(|e| {
+                                e.meta.id == profile.lighting.effect
+                                    && (e.is_composition || e.is_animation)
+                                    && e.file.is_some()
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        current.is_some(),
+                                        egui::Button::new("Use current lighting"),
+                                    )
+                                    .on_hover_text(
+                                        "Assign the lighting currently selected on the Play tab.",
+                                    )
+                                    .clicked()
+                                {
+                                    profile.lighting = current.clone().unwrap();
+                                    dirty = true;
+                                }
+                                if let Some(effect) = assigned_editable {
+                                    if ui
+                                        .add_enabled(
+                                            editor_clean,
+                                            egui::Button::new("Edit lighting…"),
+                                        )
+                                        .on_hover_text("Open this custom lighting in Create.")
+                                        .on_disabled_hover_text(
+                                            "Save your changes in Create before opening another composition.",
+                                        )
+                                        .clicked()
+                                    {
+                                        edit_effect = Some(effect.clone());
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        editor_clean,
+                                        egui::Button::new("New custom lighting…"),
+                                    )
+                                    .on_hover_text(
+                                        "Paint a new per-key lighting in Create and assign it to this profile when saved.",
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Save your changes in Create before starting a new composition.",
+                                    )
+                                    .clicked()
+                                {
+                                    create_for_profile = Some((index, profile.name.clone()));
+                                }
+                            });
                         });
                 });
             });
@@ -865,9 +940,11 @@ impl App {
         }
         if let Some(index) = remove {
             self.settings.app_lighting.profiles.remove(index);
+            self.assign_to_profile = None;
             dirty = true;
         } else if let Some((from, to)) = move_profile {
             self.settings.app_lighting.profiles.swap(from, to);
+            self.assign_to_profile = None;
             dirty = true;
         }
         if ui.button("Add application profile").clicked() {
@@ -883,6 +960,17 @@ impl App {
             self.engine.send(Cmd::ConfigureAppLighting(
                 self.settings.app_lighting.clone(),
             ));
+        }
+        if let Some(effect) = edit_effect {
+            self.open_effect_in_editor(&effect);
+        } else if let Some((index, name)) = create_for_profile {
+            if self.live_active {
+                self.engine.send(Cmd::LivePreview(None));
+                self.live_active = false;
+            }
+            self.editor = Some(Editor::new_named(&name, leds));
+            self.assign_to_profile = Some(index);
+            self.tab = Tab::Create;
         }
     }
 
@@ -1236,8 +1324,7 @@ impl eframe::App for App {
                                 );
                                 for (index, effect) in visible {
                                     matches += 1;
-                                    let blocked =
-                                        wireless && (effect.is_animation || effect.is_composition);
+                                    let blocked = wireless && effect.blocks_wireless;
                                     let response = ui
                                         .add_enabled_ui(!blocked, |ui| {
                                             ui.add_sized(
@@ -1362,7 +1449,8 @@ impl eframe::App for App {
             }
 
             if self.tab == Tab::Apps {
-                egui::ScrollArea::vertical().show(ui, |ui| self.app_profiles_ui(ui));
+                let leds = frame.len().max(1);
+                egui::ScrollArea::vertical().show(ui, |ui| self.app_profiles_ui(ui, leds));
                 return;
             }
 
@@ -1377,19 +1465,67 @@ impl eframe::App for App {
                 let anim_dir = self.anim_dir.clone();
                 let saved = self.editor.as_ref().map_or(true, |ed| !ed.dirty);
                 let mut new_composition = false;
+                let mut open_effect: Option<crate::engine::EffectInfo> = None;
+                let editable_effects: Vec<_> = effects
+                    .iter()
+                    .filter(|e| (e.is_composition || e.is_animation) && e.file.is_some())
+                    .collect();
                 ui.horizontal(|ui| {
                     ui.heading("Create");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        new_composition = ui.add_enabled(saved, egui::Button::new("New composition"))
-                            .on_disabled_hover_text("Save your changes before starting a new composition.").clicked();
+                        new_composition = ui
+                            .add_enabled(saved, egui::Button::new("New composition"))
+                            .on_disabled_hover_text(
+                                "Save your changes before starting a new composition.",
+                            )
+                            .clicked();
+                        if !editable_effects.is_empty() {
+                            ui.add_enabled_ui(saved, |ui| {
+                                ui.menu_button("Open…", |ui| {
+                                    for effect in &editable_effects {
+                                        if ui.button(&effect.meta.name).clicked() {
+                                            open_effect = Some((*effect).clone());
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            })
+                            .response
+                            .on_disabled_hover_text(
+                                "Save your changes before switching compositions.",
+                            );
+                        }
                     });
                 });
                 theme::muted(ui, "Combine static keys, motion, and painted animation.");
+                if let Some(profile_idx) = self.assign_to_profile {
+                    if let Some(profile) = self.settings.app_lighting.profiles.get(profile_idx) {
+                        let profile_name = profile.name.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            theme::muted(
+                                ui,
+                                format!(
+                                    "Saving will assign this lighting to profile '{profile_name}'."
+                                ),
+                            );
+                            if ui.small_button("Cancel").clicked() {
+                                self.assign_to_profile = None;
+                            }
+                        });
+                    } else {
+                        self.assign_to_profile = None;
+                    }
+                }
                 ui.add_space(12.0);
-                if new_composition {
-                    self.engine.send(Cmd::LivePreview(None)); self.live_active = false;
+                if let Some(effect) = open_effect {
+                    self.open_effect_in_editor(&effect);
+                } else if new_composition {
+                    self.engine.send(Cmd::LivePreview(None));
+                    self.live_active = false;
+                    self.assign_to_profile = None;
                     self.editor = Some(Editor::new(frame.len().max(1)));
                 }
+                let mut just_saved: Option<String> = None;
                 if let Some(ed) = self.editor.as_mut() {
                     ed.tick(ctx.input(|input| input.stable_dt));
                     let matching_size = ed.comp.leds == frame.len();
@@ -1409,7 +1545,16 @@ impl eframe::App for App {
                     {
                         ed.nvram_result = Some(result);
                     }
-                    editor::show(ui, ed, &layout, &anim_dir, can_save && matching_size, can_stream);
+                    if editor::show(
+                        ui,
+                        ed,
+                        &layout,
+                        &anim_dir,
+                        can_save && matching_size,
+                        can_stream,
+                    ) {
+                        just_saved = Some(ed.saved_id());
+                    }
                     if ed.playing {
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     }
@@ -1431,6 +1576,27 @@ impl eframe::App for App {
                         self.live_active = true;
                     }
                 }
+                if let Some(saved_id) = just_saved {
+                    self.engine.send(Cmd::Rescan);
+                    if let Some(profile_idx) = self.assign_to_profile.take() {
+                        if let Some(profile) =
+                            self.settings.app_lighting.profiles.get_mut(profile_idx)
+                        {
+                            profile.lighting = LightingPreset {
+                                effect: saved_id,
+                                params: std::collections::BTreeMap::new(),
+                            };
+                            let profile_name = profile.name.clone();
+                            self.settings.save();
+                            self.engine.send(Cmd::ConfigureAppLighting(
+                                self.settings.app_lighting.clone(),
+                            ));
+                            self.notice = Some(format!(
+                                "Saved and assigned to profile '{profile_name}'."
+                            ));
+                        }
+                    }
+                }
                 return;
             }
 
@@ -1441,7 +1607,7 @@ impl eframe::App for App {
                         .selected_text(effects.get(self.selected).map(|effect| effect.meta.name.as_str()).unwrap_or("Choose an effect"))
                         .show_ui(ui, |ui| {
                             for (index, effect) in effects.iter().enumerate() {
-                                let available = !(wireless && (effect.is_animation || effect.is_composition));
+                                let available = !(wireless && effect.blocks_wireless);
                                 if ui.add_enabled(available, egui::SelectableLabel::new(self.selected == index, &effect.meta.name)).clicked() {
                                     self.selected = index;
                                     self.params = Params::from_specs(&effect.meta.params);
@@ -1471,34 +1637,14 @@ impl eframe::App for App {
                 // Compositions and keyframe animations both open in the editor:
                 // a legacy animation is wrapped as a single keyframe layer, so
                 // anything made here can be reworked rather than only replaced.
-                if effect.is_composition || effect.is_animation {
-                    if let Some(file) = effect.file.clone() {
-                        if ui
-                            .button("Edit composition")
-                            .on_hover_text("Open in the composition editor")
-                            .clicked()
-                        {
-                            let path = self.anim_dir.join(&file);
-                            let stem = std::path::Path::new(&file)
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| file.clone());
-                            let opened = if effect.is_composition {
-                                aula_effects::Composition::load(&path)
-                                    .map(|c| Editor::from_composition(c, stem.clone()))
-                            } else {
-                                aula_effects::Animation::load(&path)
-                                    .map(|a| Editor::from_animation(a, stem.clone()))
-                            };
-                            match opened {
-                                Ok(ed) => {
-                                    self.editor = Some(ed);
-                                    self.tab = Tab::Create;
-                                }
-                                Err(e) => self.notice = Some(format!("Could not open: {e}")),
-                            }
-                        }
-                    }
+                if (effect.is_composition || effect.is_animation)
+                    && effect.file.is_some()
+                    && ui
+                        .button("Edit composition")
+                        .on_hover_text("Open in the composition editor")
+                        .clicked()
+                {
+                    self.open_effect_in_editor(effect);
                 }
             });
             if let Some(f) = &effect.file {
@@ -1579,17 +1725,42 @@ fn preset_ui(
         egui::ComboBox::from_id_salt("preset-effect")
             .selected_text(label)
             .show_ui(ui, |ui| {
-                for effect in effects {
-                    if ui
-                        .selectable_label(preset.effect == effect.meta.id, &effect.meta.name)
-                        .clicked()
-                        && preset.effect != effect.meta.id
-                    {
-                        *preset = LightingPreset::capture(
-                            effect.meta.id.clone(),
-                            &Params::from_specs(&effect.meta.params),
-                        );
-                        changed = true;
+                let group_of = |e: &crate::engine::EffectInfo| -> usize {
+                    if e.is_composition {
+                        3
+                    } else if e.is_animation {
+                        2
+                    } else if e.is_script {
+                        1
+                    } else {
+                        0
+                    }
+                };
+                for (group, heading) in ["Built-in", "Scripts", "Animations", "Compositions"]
+                    .iter()
+                    .enumerate()
+                {
+                    let items: Vec<_> = effects.iter().filter(|e| group_of(e) == group).collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.label(
+                        egui::RichText::new(*heading)
+                            .small()
+                            .color(theme::current().text_muted),
+                    );
+                    for effect in items {
+                        if ui
+                            .selectable_label(preset.effect == effect.meta.id, &effect.meta.name)
+                            .clicked()
+                            && preset.effect != effect.meta.id
+                        {
+                            *preset = LightingPreset::capture(
+                                effect.meta.id.clone(),
+                                &Params::from_specs(&effect.meta.params),
+                            );
+                            changed = true;
+                        }
                     }
                 }
             });

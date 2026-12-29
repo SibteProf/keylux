@@ -67,6 +67,10 @@ pub struct Editor {
     pub playing: bool,
     pub dirty: bool,
     pub file_name: String,
+    /// When true, `file_name` tracks `comp.name` and the first save picks a
+    /// non-colliding filename so creating a second lighting never silently
+    /// overwrites an existing one.
+    file_name_linked: bool,
     pub status: Option<String>,
     /// Stream the composited preview to the physical keyboard while editing.
     pub live: bool,
@@ -84,23 +88,33 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(leds: usize) -> Self {
+        Self::new_named("My effect", leds)
+    }
+
+    pub fn new_named(name: &str, leds: usize) -> Self {
+        let display = if name.trim().is_empty() {
+            "My effect"
+        } else {
+            name.trim()
+        };
         Self::from_parts(
-            Composition::new("My effect", leds.max(1)),
-            "my-effect".into(),
+            Composition::new(display, leds.max(1)),
+            sanitise(display),
+            true,
         )
     }
 
     /// Open an existing composition for editing.
     pub fn from_composition(comp: Composition, file_name: String) -> Self {
-        Self::from_parts(comp, file_name)
+        Self::from_parts(comp, file_name, false)
     }
 
     /// Open a legacy `.json` animation, wrapped as a single keyframe layer.
     pub fn from_animation(anim: Animation, file_name: String) -> Self {
-        Self::from_parts(Composition::from_animation(anim), file_name)
+        Self::from_parts(Composition::from_animation(anim), file_name, false)
     }
 
-    fn from_parts(comp: Composition, file_name: String) -> Self {
+    fn from_parts(comp: Composition, file_name: String, file_name_linked: bool) -> Self {
         Self {
             comp,
             active: 0,
@@ -115,6 +129,7 @@ impl Editor {
             frame_requested: false,
             nvram_result: None,
             file_name,
+            file_name_linked,
             status: None,
             live: false,
             undo: Vec::new(),
@@ -124,6 +139,11 @@ impl Editor {
             stroke_open: false,
             keyboard_key: 0,
         }
+    }
+
+    /// Registry effect id this composition saves under.
+    pub fn saved_id(&self) -> String {
+        sanitise(&self.file_name)
     }
 
     // ---- layer access ----
@@ -385,7 +405,12 @@ impl Editor {
     }
 
     pub fn save(&mut self, dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        let name = sanitise(&self.file_name);
+        let name = if self.file_name_linked {
+            let base = sanitise(&self.comp.name);
+            unique_file_stem(dir, &base)
+        } else {
+            sanitise(&self.file_name)
+        };
         let path = dir.join(format!("{name}.klx"));
         self.sync_timeline();
         for layer in &mut self.comp.layers {
@@ -395,6 +420,8 @@ impl Editor {
         }
         match self.comp.save(&path) {
             Ok(()) => {
+                self.file_name = name;
+                self.file_name_linked = false;
                 self.dirty = false;
                 self.status = Some(format!("Saved to {}", path.display()));
                 Some(path)
@@ -406,6 +433,12 @@ impl Editor {
         }
     }
 
+    /// Save a separate copy under a fresh, non-colliding file name.
+    pub fn save_as_copy(&mut self, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.file_name_linked = true;
+        self.save(dir)
+    }
+
     pub fn tick(&mut self, dt: f32) {
         if self.playing {
             self.playhead = (self.playhead + dt) % self.comp.duration.max(0.001);
@@ -413,7 +446,7 @@ impl Editor {
     }
 }
 
-/// Draw the editor.
+/// Draw the editor. Returns `true` when the composition was saved this frame.
 pub fn show(
     ui: &mut egui::Ui,
     ed: &mut Editor,
@@ -421,16 +454,18 @@ pub fn show(
     anim_dir: &std::path::Path,
     can_save: bool,
     can_stream: bool,
-) {
+) -> bool {
     handle_shortcuts(ui, ed);
+    let mut saved = false;
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-        ed.save(anim_dir);
+        saved |= ed.save(anim_dir).is_some();
     }
     egui::ScrollArea::vertical()
         .id_salt("composition-editor")
         .show(ui, |ui| {
-            show_contents(ui, ed, layout, anim_dir, can_save, can_stream);
+            saved |= show_contents(ui, ed, layout, anim_dir, can_save, can_stream);
         });
+    saved
 }
 
 fn show_contents(
@@ -440,8 +475,8 @@ fn show_contents(
     anim_dir: &std::path::Path,
     can_save: bool,
     can_stream: bool,
-) {
-    top_bar(ui, ed, anim_dir, can_save);
+) -> bool {
+    let saved = top_bar(ui, ed, anim_dir, can_save);
     ui.add_space(12.0);
     if ui.available_width() >= 860.0 {
         ui.horizontal_top(|ui| {
@@ -476,6 +511,7 @@ fn show_contents(
         ui.add_space(12.0);
         theme::muted(ui, status);
     }
+    saved
 }
 
 fn canvas_and_tools(ui: &mut egui::Ui, ed: &mut Editor, layout: &[KeyPos], can_stream: bool) {
@@ -634,11 +670,12 @@ fn handle_shortcuts(ui: &egui::Ui, ed: &mut Editor) {
     }
 }
 
-fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, anim_dir: &std::path::Path, can_save: bool) {
+fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, anim_dir: &std::path::Path, can_save: bool) -> bool {
     let pal = theme::current();
-    let persisted = anim_dir
-        .join(format!("{}.klx", sanitise(&ed.file_name)))
-        .is_file();
+    let persisted = !ed.file_name_linked
+        && anim_dir
+            .join(format!("{}.klx", sanitise(&ed.file_name)))
+            .is_file();
     let status = if ed.dirty {
         "Unsaved changes"
     } else if persisted {
@@ -646,20 +683,39 @@ fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, anim_dir: &std::path::Path, can_s
     } else {
         "Draft · Not saved yet"
     };
+    let mut saved = false;
     let name_width = (ui.available_width() - 170.0).clamp(140.0, 300.0);
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(name_width, 58.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             let name = ui.add(egui::TextEdit::singleline(&mut ed.comp.name)
                 .desired_width(name_width - 10.0).hint_text("Composition name").font(egui::FontId::proportional(18.0)));
             name.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Composition name"));
-            if name.changed() { ed.dirty = true; }
+            if name.changed() {
+                if ed.file_name_linked {
+                    ed.file_name = sanitise(&ed.comp.name);
+                }
+                ed.dirty = true;
+            }
             ui.label(egui::RichText::new(status).small().color(pal.text_muted));
         });
         ui.add_space(8.0);
-        if ui.add(theme::primary_button("Save")).on_hover_text("Save composition (Ctrl/Cmd+S)").clicked() { ed.save(anim_dir); }
+        if ui.add(theme::primary_button("Save")).on_hover_text("Save composition (Ctrl/Cmd+S)").clicked() {
+            saved |= ed.save(anim_dir).is_some();
+        }
         ui.menu_button("File", |ui| {
             ui.label("File name");
-            ui.text_edit_singleline(&mut ed.file_name);
+            if ui.text_edit_singleline(&mut ed.file_name).changed() {
+                ed.file_name_linked = false;
+            }
+            ui.add_space(6.0);
+            if ui
+                .button("Save as copy")
+                .on_hover_text("Save a separate copy as a new file.")
+                .clicked()
+            {
+                saved |= ed.save_as_copy(anim_dir).is_some();
+                ui.close_menu();
+            }
             ui.add_space(8.0);
             if ui.add_enabled(can_save, egui::Button::new("Save current frame to keyboard"))
                 .on_hover_text("Permanently stores this single frame on the keyboard. Animation still needs keylux running.")
@@ -675,6 +731,7 @@ fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, anim_dir: &std::path::Path, can_s
     if let Some(Err(message)) = &ed.nvram_result {
         ui.colored_label(pal.danger, format!("Could not save frame: {message}"));
     }
+    saved
 }
 
 /// The layer stack: add / reorder / blend / opacity / enable, and pick active.
@@ -1421,6 +1478,19 @@ fn lerp_rgb(a: Rgb, b: Rgb, f: f32) -> Rgb {
     Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
 }
 
+fn unique_file_stem(dir: &std::path::Path, base: &str) -> String {
+    if !dir.join(format!("{base}.klx")).exists() {
+        return base.to_string();
+    }
+    for n in 2.. {
+        let candidate = format!("{base}-{n}");
+        if !dir.join(format!("{candidate}.klx")).exists() {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
 fn sanitise(name: &str) -> String {
     let s: String = name
         .trim()
@@ -1622,5 +1692,33 @@ mod tests {
     fn file_names_are_sanitised() {
         assert_eq!(sanitise("My Cool FX!"), "my-cool-fx-");
         assert_eq!(sanitise("   "), "effect");
+    }
+
+    #[test]
+    fn saving_multiple_new_compositions_does_not_overwrite_previous_files() {
+        let dir = std::env::temp_dir().join(format!("keylux-editor-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut first = Editor::new_named("CS2", 4);
+        first.paint(0, Rgb::new(255, 0, 0));
+        let p1 = first.save(&dir).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "cs2.klx");
+
+        // Re-saving the same composition updates its own file rather than creating cs2-2.klx.
+        first.paint(1, Rgb::new(0, 255, 0));
+        let p1_again = first.save(&dir).unwrap();
+        assert_eq!(p1_again, p1);
+
+        // Creating a second composition with the same name gets a unique file instead of overwriting.
+        let mut second = Editor::new_named("CS2", 4);
+        let p2 = second.save(&dir).unwrap();
+        assert_eq!(p2.file_name().unwrap(), "cs2-2.klx");
+
+        // Save as copy creates another distinct file.
+        let p3 = second.save_as_copy(&dir).unwrap();
+        assert_eq!(p3.file_name().unwrap(), "cs2-3.klx");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

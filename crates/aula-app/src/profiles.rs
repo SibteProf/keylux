@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use aula_effects::registry::{Registry, Source};
+use aula_effects::registry::Registry;
 use aula_effects::{ParamKind, ParamSpec, Params, Value};
 use aula_protocol::Rgb;
 use serde::{Deserialize, Serialize};
@@ -202,13 +202,8 @@ pub fn resolve(
         .map(|i| &config.profiles[i].lighting)
         .unwrap_or(&config.default);
     let usable = |preset: &LightingPreset| {
-        reg.find(&preset.effect).filter(|i| {
-            !wireless
-                || !matches!(
-                    reg.entries[*i].source,
-                    Source::Animation(_) | Source::Composition(_)
-                )
-        })
+        reg.find(&preset.effect)
+            .filter(|i| !wireless || !reg.entries[*i].blocks_wireless())
     };
     let mut status = ProfileStatus {
         application: application.map(|app| {
@@ -358,6 +353,7 @@ fn windows_foreground() -> Foreground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aula_effects::registry::Source;
 
     fn profile(name: &str, applications: &str, effect: &str) -> AppProfile {
         AppProfile {
@@ -630,5 +626,41 @@ mod tests {
         assert_eq!(preset.restore(&specs).float("speed", 0.0), 1.0);
         preset.params.insert("direction".into(), SavedValue::Int(1));
         assert_eq!(preset.restore(&specs).int("direction", 0), 1);
+    }
+
+    #[test]
+    fn multiple_static_per_key_compositions_switch_by_app_even_on_wireless() {
+        let dir =
+            std::env::temp_dir().join(format!("keylux-profiles-static-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        aula_effects::Composition::new("CS2", 4)
+            .save(dir.join("cs2.klx"))
+            .unwrap();
+        aula_effects::Composition::new("Valorant", 4)
+            .save(dir.join("valorant.klx"))
+            .unwrap();
+
+        let reg = Registry::with_all("../../effects", &dir);
+        let config = AppLighting {
+            enabled: true,
+            profiles: vec![
+                profile("CS2", "cs2.exe", "cs2"),
+                profile("Valorant", "valorant.exe", "valorant"),
+            ],
+            default: LightingPreset::default(),
+        };
+        for wireless in [false, true] {
+            let (sel, status) = resolve(&config, &reg, Some("cs2.exe"), wireless).unwrap();
+            assert_eq!(reg.entries[sel.index].meta.id, "cs2");
+            assert_eq!(status.active.as_deref(), Some("CS2"));
+            assert_eq!(status.warning, None);
+
+            let (sel, status) = resolve(&config, &reg, Some("valorant.exe"), wireless).unwrap();
+            assert_eq!(reg.entries[sel.index].meta.id, "valorant");
+            assert_eq!(status.active.as_deref(), Some("Valorant"));
+            assert_eq!(status.warning, None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

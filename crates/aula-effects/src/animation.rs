@@ -206,9 +206,24 @@ impl Animation {
         }
     }
 
+    /// True when every frame of the animation has identical colours (no motion).
+    pub fn is_static(&self) -> bool {
+        let Some(first) = self.keyframes.first() else {
+            return true;
+        };
+        self.keyframes
+            .iter()
+            .skip(1)
+            .all(|k| k.colors == first.colors)
+    }
+
     /// Sample the animation at `t` seconds.
     pub fn sample(&self, t: f32, out: &mut Frame) {
         if self.keyframes.is_empty() {
+            return;
+        }
+        if self.keyframes.len() == 1 {
+            write_kf(&self.keyframes[0], out);
             return;
         }
         let t = if self.loops {
@@ -307,22 +322,32 @@ impl AnimationEffect {
 
 impl Effect for AnimationEffect {
     fn meta(&self) -> EffectMeta {
+        let is_static = self.anim.is_static();
+        let params = if is_static {
+            vec![ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0)]
+        } else {
+            vec![
+                ParamSpec::float("speed", "Speed", 0.1, 4.0, 1.0),
+                ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0),
+            ]
+        };
         EffectMeta {
             id: self.id.clone(),
             name: self.anim.name.clone(),
             description: if self.anim.description.is_empty() {
-                format!(
-                    "{} keyframes over {:.1}s",
-                    self.anim.keyframes.len(),
-                    self.anim.duration
-                )
+                if is_static {
+                    "Static per-key lighting".into()
+                } else {
+                    format!(
+                        "{} keyframes over {:.1}s",
+                        self.anim.keyframes.len(),
+                        self.anim.duration
+                    )
+                }
             } else {
                 self.anim.description.clone()
             },
-            params: vec![
-                ParamSpec::float("speed", "Speed", 0.1, 4.0, 1.0),
-                ParamSpec::float("brightness", "Brightness", 0.0, 1.0, 1.0),
-            ],
+            params,
         }
     }
 

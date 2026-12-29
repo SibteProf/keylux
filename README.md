@@ -97,7 +97,7 @@ use the existing limited palette.
 
 ### Windows installation
 
-Run `Keylux-0.5.2-Setup-x64.exe`. Choose an installation folder; the default is
+Run `Keylux-0.5.3-Setup-x64.exe`. Choose an installation folder; the default is
 `C:\Program Files (x86)\Keylux`. Setup requests administrator access, installs
 for all users, adds a Start menu shortcut, and offers an
 optional desktop shortcut. Later
